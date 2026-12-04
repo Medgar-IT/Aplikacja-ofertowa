@@ -23,6 +23,11 @@ LOGO_URL = "https://jjkcdlsniwytkyregzrf.supabase.co/storage/v1/object/public/pr
 BRAND_COLOR = "#54B6A6"
 UNIT_OPTIONS = ["szt", "kg", "mb", "kpl"]
 DOC_TYPE_OPTIONS = ["Oferta", "Zamówienie"]
+AUTHOR_OPTIONS = ["Magda", "Aneta"]
+AUTHOR_INITIALS = {
+    "Magda": "MD",
+    "Aneta": "AS",
+}
 PAYMENT_TERMS_OPTIONS = ["7 dni", "14 dni", "21 dni", "30 dni", "Przedpłata"]
 VAT_RATE = 0.23
 
@@ -152,6 +157,9 @@ def init_creator_state() -> None:
     if "document_type" not in st.session_state:
         st.session_state.document_type = "Oferta"
 
+    if "document_author" not in st.session_state:
+        st.session_state.document_author = "Magda"
+
     if "selected_client_id" not in st.session_state:
         st.session_state.selected_client_id = None
 
@@ -198,12 +206,62 @@ def sanitize_filename(name: str) -> str:
     return cleaned or "Klient"
 
 
-def generate_offer_number(document_type: str = "Oferta") -> str:
-    """Generuje unikalny numer dokumentu (np. OFE/2026/11/A1B2 lub ZAM/2026/11/A1B2)."""
+def _parse_supabase_iso_datetime(value: Any) -> Optional[datetime]:
+    """Bezpiecznie parsuje znacznik czasu ISO zwracany przez Supabase (np. 2026-12-04T15:30:12.123456+00:00 lub ...Z)."""
+    if not value:
+        return None
+    if isinstance(value, datetime):
+        return value
+    try:
+        ts = pd.to_datetime(str(value), utc=True, errors="coerce")
+        if pd.isna(ts):
+            return None
+        return ts.to_pydatetime()
+    except Exception:
+        try:
+            return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        except Exception:
+            return None
+
+
+def generate_document_number(
+    doc_type: str,
+    author: str,
+    supabase: Optional[Client] = None,
+) -> str:
+    """
+    Generuje kolejny numer dokumentu w formacie: {kolejny_numer}/{inicjały}/{miesiąc}/{rok}.
+    Przykład: '1/AS/12/2026' lub '2/MD/12/2026'.
+    Liczy istniejące dokumenty danego typu (`doc_type`) utworzone w bieżącym miesiącu i roku,
+    a następnie dodaje 1.
+    """
+    initials = AUTHOR_INITIALS.get(author, "MD")
     now = datetime.now()
-    prefix = "ZAM" if document_type == "Zamówienie" else "OFE"
-    short_uid = uuid.uuid4().hex[:4].upper()
-    return f"{prefix}/{now.strftime('%Y/%m')}/{short_uid}"
+    current_month = now.month
+    current_year = now.year
+    month_str = now.strftime("%m")
+    year_str = now.strftime("%Y")
+
+    client = supabase or init_connection()
+    count_in_current_month = 0
+
+    try:
+        response = (
+            client.table("offers")
+            .select("created_at")
+            .eq("document_type", doc_type)
+            .execute()
+        )
+        rows = response.data or []
+        for row in rows:
+            dt = _parse_supabase_iso_datetime(row.get("created_at"))
+            if dt is not None and dt.year == current_year and dt.month == current_month:
+                count_in_current_month += 1
+    except Exception:
+        count_in_current_month = 0
+
+    next_number = count_in_current_month + 1
+    return f"{next_number}/{initials}/{month_str}/{year_str}"
 
 
 def format_product_label_with_code(product: Dict[str, Any]) -> str:
@@ -330,7 +388,7 @@ def generate_pdf(
     doc_title_prefix = "ZAMÓWIENIE" if is_order else "OFERTA"
 
     logo_base64 = url_to_base64(LOGO_URL)
-    final_offer_number = offer_number or generate_offer_number(document_type)
+    final_offer_number = offer_number or generate_document_number(document_type, "Magda")
     final_offer_date = offer_date or datetime.now().strftime("%d.%m.%Y")
     final_realization_date = format_date_pl(realization_date)
     final_delivery_address = (delivery_address or "").strip()
@@ -854,6 +912,8 @@ def save_offer_to_database(
     products_by_id: Dict[str, Dict[str, Any]],
     total_net_value: float,
     document_type: str = "Oferta",
+    author: str = "Magda",
+    offer_number: Optional[str] = None,
     delivery_address: Optional[str] = None,
     realization_date: Optional[date] = None,
     payment_terms: Optional[str] = None,
@@ -863,13 +923,13 @@ def save_offer_to_database(
     `delivery_address`, `realization_date`, `payment_terms` oraz `offer_number`) i pozycje w `offer_items`.
     Zwraca krotkę: (offer_id, offer_number, items_pdf_payload).
     """
-    offer_number = generate_offer_number(document_type)
+    final_offer_number = offer_number or generate_document_number(document_type, author, supabase=supabase)
     is_order = document_type == "Zamówienie"
 
     offer_payload: Dict[str, Any] = {
         "client_id": current_client["id"],
         "total_net_value": round(total_net_value, 2),
-        "offer_number": offer_number,
+        "offer_number": final_offer_number,
         "document_type": document_type,
         "delivery_address": (delivery_address or "").strip() if is_order else None,
         "realization_date": realization_date.isoformat() if (is_order and realization_date) else None,
@@ -931,7 +991,7 @@ def save_offer_to_database(
         else:
             raise db_err
 
-    return offer_id, offer_number, items_pdf_payload
+    return offer_id, final_offer_number, items_pdf_payload
 
 
 # 8. Widok zakładki "📄 Kreator Dokumentu" (tab1)
@@ -963,17 +1023,31 @@ def render_creator_tab(supabase: Client) -> None:
     client_ids = list(clients_by_id.keys())
     product_ids = list(products_by_id.keys())
 
-    # 1. Wybór typu dokumentu na samej górze kreatora
+    # 1. Wybór typu dokumentu oraz osoby sporządzającej na samej górze kreatora
     if st.session_state.document_type not in DOC_TYPE_OPTIONS:
         st.session_state.document_type = "Oferta"
+    if st.session_state.document_author not in AUTHOR_OPTIONS:
+        st.session_state.document_author = "Magda"
 
-    doc_type_idx = DOC_TYPE_OPTIONS.index(st.session_state.document_type)
-    chosen_doc_type = st.selectbox(
-        "Typ dokumentu:",
-        options=DOC_TYPE_OPTIONS,
-        index=doc_type_idx,
-    )
-    st.session_state.document_type = chosen_doc_type
+    top_col1, top_col2 = st.columns(2)
+    with top_col1:
+        doc_type_idx = DOC_TYPE_OPTIONS.index(st.session_state.document_type)
+        chosen_doc_type = st.selectbox(
+            "Typ dokumentu:",
+            options=DOC_TYPE_OPTIONS,
+            index=doc_type_idx,
+        )
+        st.session_state.document_type = chosen_doc_type
+
+    with top_col2:
+        author_idx = AUTHOR_OPTIONS.index(st.session_state.document_author)
+        chosen_author = st.selectbox(
+            "Osoba sporządzająca:",
+            options=AUTHOR_OPTIONS,
+            index=author_idx,
+        )
+        st.session_state.document_author = chosen_author
+
     is_order = chosen_doc_type == "Zamówienie"
 
     st.divider()
@@ -1229,6 +1303,11 @@ def render_creator_tab(supabase: Client) -> None:
         ):
             try:
                 with st.spinner("Zapisywanie wersji roboczej w bazie Supabase..."):
+                    generated_number = generate_document_number(
+                        chosen_doc_type,
+                        chosen_author,
+                        supabase=supabase,
+                    )
                     _, offer_number, _ = save_offer_to_database(
                         supabase=supabase,
                         current_client=current_client,
@@ -1236,6 +1315,8 @@ def render_creator_tab(supabase: Client) -> None:
                         products_by_id=products_by_id,
                         total_net_value=total_net_value,
                         document_type=chosen_doc_type,
+                        author=chosen_author,
+                        offer_number=generated_number,
                         delivery_address=st.session_state.delivery_address if is_order else None,
                         realization_date=st.session_state.realization_date if is_order else None,
                         payment_terms=st.session_state.payment_terms if is_order else None,
@@ -1253,6 +1334,11 @@ def render_creator_tab(supabase: Client) -> None:
         ):
             try:
                 with st.spinner("Zapisywanie w bazie Supabase i generowanie pliku PDF..."):
+                    generated_number = generate_document_number(
+                        chosen_doc_type,
+                        chosen_author,
+                        supabase=supabase,
+                    )
                     _, offer_number, items_pdf_payload = save_offer_to_database(
                         supabase=supabase,
                         current_client=current_client,
@@ -1260,6 +1346,8 @@ def render_creator_tab(supabase: Client) -> None:
                         products_by_id=products_by_id,
                         total_net_value=total_net_value,
                         document_type=chosen_doc_type,
+                        author=chosen_author,
+                        offer_number=generated_number,
                         delivery_address=st.session_state.delivery_address if is_order else None,
                         realization_date=st.session_state.realization_date if is_order else None,
                         payment_terms=st.session_state.payment_terms if is_order else None,
@@ -1652,11 +1740,11 @@ def render_documents_history_tab(supabase: Client, target_doc_type: str) -> None
 
     for offer in offers_data:
         offer_id = offer["id"]
-        created_dt = pd.to_datetime(offer["created_at"])
-        created_str = created_dt.strftime("%Y-%m-%d %H:%M")
-        offer_date_pdf = created_dt.strftime("%d.%m.%Y")
-        default_prefix = "ZAM" if is_order_tab else "OFE"
-        offer_number = offer.get("offer_number") or f"{default_prefix}/{created_dt.strftime('%Y/%m')}/{offer_id[:4].upper()}"
+        created_dt = _parse_supabase_iso_datetime(offer.get("created_at"))
+        created_str = created_dt.strftime("%Y-%m-%d %H:%M") if created_dt else "—"
+        offer_date_pdf = created_dt.strftime("%d.%m.%Y") if created_dt else datetime.now().strftime("%d.%m.%Y")
+        raw_offer_number = (offer.get("offer_number") or "").strip()
+        offer_number = raw_offer_number if raw_offer_number else f"Brak numeru ({offer_id[:8]})"
         client_info = offer.get("clients") or {}
         client_name = client_info.get("name", "Nieznany klient")
         total_net = float(offer.get("total_net_value") or 0.0)
@@ -1666,14 +1754,14 @@ def render_documents_history_tab(supabase: Client, target_doc_type: str) -> None
         payment_terms = offer.get("payment_terms") or "7 dni"
         offer_items_raw = offer.get("offer_items") or []
 
-        badge_icon = "📦 ZAMÓWIENIE" if is_order_tab else "📄 OFERTA"
+        badge_icon = "📦" if is_order_tab else "📄"
         amount_summary = (
             f"NETTO: {format_pl_currency(total_net)} zł (BRUTTO: {format_pl_currency(total_gross)} zł)"
             if is_order_tab
             else f"NETTO: {format_pl_currency(total_net)} zł"
         )
         expander_title = (
-            f"{badge_icon} {offer_number}  |  📅 {created_str}  |  🏢 {client_name}  |  💰 {amount_summary}"
+            f"{badge_icon} {offer_number}  —  🏢 {client_name}  |  📅 {created_str}  |  💰 {amount_summary}"
         )
 
         with st.expander(expander_title, expanded=False):
@@ -1743,6 +1831,10 @@ def render_documents_history_tab(supabase: Client, target_doc_type: str) -> None
                     use_container_width=True,
                 ):
                     st.session_state.document_type = target_doc_type
+                    if "/AS/" in offer_number:
+                        st.session_state.document_author = "Aneta"
+                    elif "/MD/" in offer_number:
+                        st.session_state.document_author = "Magda"
                     st.session_state.selected_client_id = offer.get("client_id")
                     st.session_state.delivery_address = delivery_address
                     st.session_state.payment_terms = (
